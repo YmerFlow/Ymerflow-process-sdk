@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import subprocess
+import traceback
 import requests
 import fsspec
 from datetime import datetime
@@ -24,6 +25,25 @@ except ImportError:
 
     def get_entry_points(group):
         return pkg_resources.iter_entry_points(group)
+
+
+def _write_json_atomic(url, obj, storage_kwargs):
+    """Write JSON to ``url`` as a SINGLE direct write (no temp+rename).
+
+    Used for the per-fragment commit marker, whose presence the backend reads as
+    the fragment's DONE signal — so it must never be observable half-written. On an
+    object store a single ``PutObject`` already gives exactly that: the object is
+    invisible until fully written, so a crash leaves it absent (→ FAILED), never
+    partial — the "absent ⟹ FAILED, never premature" invariant. A temp-then-move
+    is both unnecessary here AND forbidden: ``fs.mv`` is copy(HeadObject+CopyObject)
+    +delete, and the pod's storage credential is write-scoped (PutObject only — it
+    reads its inputs through the backend HTTP proxy, not S3), so copy/head 403s.
+    Markers are tiny, so the PutObject is single-part and atomic. See
+    docs/plans/parallelization/architecture/fragment-store.md ("Why not
+    move-at-commit").
+    """
+    with fsspec.open(url, "w", **storage_kwargs) as f:
+        f.write(json.dumps(obj))
 
 
 def get_storage_kwargs(refresher_process=None):
@@ -64,8 +84,19 @@ def main():
     storage_base = os.environ['STORAGE_BASE']
     credential_strategy = os.environ.get('CREDENTIAL_STRATEGY', 'static-key')
 
-    # Parse parameters
+    # Parse parameters. PARAMETERS_JSON carries EITHER a bare fragment (a single
+    # parameter dict — today's exact payload, which an old-environment runner reads
+    # unchanged) OR an ordered list of per-fragment {part_path, parameters} for a
+    # fan-out version. Normalize to a list of fragments and loop over them, calling
+    # run() once per fragment. See docs/plans/parallelization/03-...
     parameters = json.loads(parameters_json)
+    if isinstance(parameters, list):
+        fanout = True
+        fragments = parameters
+    else:
+        # Bare/whole payload: one fragment, no part_path (whole-dataset run).
+        fanout = False
+        fragments = [{"part_path": None, "parameters": parameters}]
 
     print(f"Running process type: {process_type}")
     print(f"Process ID: {process_id}")
@@ -126,26 +157,75 @@ def main():
 
         print(f"Loaded process class: {process_class}")
 
-        # Inject storage context into parameters
-        storage_context = {
-            'process_id': process_id,
-            'project_id': project_id,
-            'version': version,
-            'storage_base': storage_base,
-            'storage_kwargs': get_storage_kwargs(refresher_process)
-        }
+        # Storage kwargs are resolved ONCE per pod (the short-lived-credential
+        # re-mint + its refresher subprocess, above, are per-pod — one refresher
+        # for the whole batch, never one per fragment).
+        storage_kwargs = get_storage_kwargs(refresher_process)
 
-        # Execute process class run method with storage context
-        result = process_class.run(storage_context=storage_context, **parameters)
+        # Loop over this pod's fragments, calling run() once per fragment. A
+        # non-fanout pod has exactly one fragment with part_path=None (the
+        # whole-dataset run — identical to the pre-fan-out behaviour).
+        print(f"Processing {len(fragments)} fragment(s) in this pod")
+        for fragment in fragments:
+            part_path = fragment.get("part_path")
+            fragment_params = fragment["parameters"]
+
+            # Inject storage context (+ the fragment's part_path) into run(). For a
+            # bare/whole payload part_path is None and the process writes a whole
+            # rooted dataset; for a fan-out fragment it is e.g. "parts/L050" and the
+            # process writes just that part + its marker.
+            storage_context = {
+                'process_id': process_id,
+                'project_id': project_id,
+                'version': version,
+                'storage_base': storage_base,
+                'storage_kwargs': storage_kwargs,
+                'part_path': part_path,
+            }
+
+            try:
+                result = process_class.run(storage_context=storage_context, **fragment_params)
+            except Exception as e:
+                # A fragment that raises is logged (full traceback to the pod log —
+                # never swallowed, CLAUDE.md rule 8) and SKIPPED; the pod continues
+                # with its remaining fragments. The skipped fragment writes no commit
+                # marker, so the backend derives it as FAILED (marker-absent ⟹ FAILED).
+                # For a bare/whole payload (no fan-out) there is nothing to skip to, so
+                # the failure propagates and the pod exits non-zero, exactly as before.
+                if not fanout:
+                    raise
+                print(f"ERROR: fragment {part_path} failed and was skipped: {e}", file=sys.stderr)
+                traceback.print_exc()
+                continue
+
+            print(f"Fragment {part_path} completed successfully")
+            print(f"Result: {result}")
+
+            # Report outputs to backend if any were generated
+            if result and isinstance(result, dict) and 'outputs' in result:
+                print(f"Reporting outputs to backend: {result['outputs']}")
+                # TODO: POST to backend to register outputs
+
+            # Per-fragment commit marker (fan-out only): written LAST, after run()
+            # has durably written all of this fragment's part files/markers, and
+            # ATOMICALLY (temp-then-rename). Its PRESENCE is what the backend reads
+            # to derive this fragment's state (present ⟹ DONE); a crash can only
+            # ever drop it, never leave it premature. A fragment may contribute to
+            # several output datasets (save points + final), so this single
+            # fragment-level marker — not any one output's index.json — is the
+            # authoritative, backend-agnostic per-fragment commit signal.
+            if fanout:
+                slug = part_path.split("/", 1)[1] if "/" in part_path else part_path
+                fragment_marker_url = (
+                    f"{storage_base}/processes/{process_id}/{version}/fragments/{slug}.json")
+                print(f"Writing fragment commit marker: {fragment_marker_url}")
+                _write_json_atomic(
+                    fragment_marker_url,
+                    {"part_path": part_path, "completed_at": datetime.utcnow().isoformat() + "Z"},
+                    storage_kwargs,
+                )
 
         print(f"Execution completed successfully")
-        print(f"Result: {result}")
-
-        # Report outputs to backend if any were generated
-        if result and isinstance(result, dict) and 'outputs' in result:
-            print(f"Reporting outputs to backend: {result['outputs']}")
-            # TODO: POST to backend to register outputs
-            # requests.post(f"{backend_url}/process/{process_id}/outputs", json=result['outputs'])
 
         # Durable completion marker. The pod's exit code (sys.exit(0) below → K8s job status) is
         # the normal success signal, but the Job is TTL-reaped 1h after finishing, so a monitor
@@ -159,7 +239,7 @@ def main():
         # successfully completed). See docs/plans/db-monitor-resilience-retry-and-sweep.md.
         marker_url = f"{storage_base}/processes/{process_id}/{version}/info.json"
         print(f"Writing completion marker: {marker_url}")
-        with fsspec.open(marker_url, 'w', **storage_context['storage_kwargs']) as f:
+        with fsspec.open(marker_url, 'w', **storage_kwargs) as f:
             json.dump({"status": "done", "completed_at": datetime.utcnow().isoformat() + "Z"}, f)
 
         sys.exit(0)
