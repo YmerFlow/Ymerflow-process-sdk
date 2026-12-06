@@ -1,11 +1,30 @@
 import os
 import sys
 import json
+import signal
 import subprocess
 import traceback
 import requests
 import fsspec
 from datetime import datetime
+
+
+class FragmentTimeout(Exception):
+    """Raised when a fragment's run() exceeds its per-fragment wall-clock budget.
+
+    The batch pod is given the whole-run budget T as its K8s active_deadline_seconds
+    (all P batch pods run in parallel, each looping its share of fragments within T).
+    To stop ONE runaway fragment from eating the whole window and starving its
+    batch-mates, the runner enforces an in-loop per-fragment budget of the even share
+    T / (fragments in this batch) around each run() call. Hitting it is treated exactly
+    like any other fragment failure: logged (never swallowed, CLAUDE.md rule 8), the
+    fragment writes no commit marker (→ backend derives FAILED), and the pod continues
+    to its next fragment. See docs/plans/parallelization/04-parallelism-batching.md.
+    """
+
+
+def _raise_fragment_timeout(signum, frame):
+    raise FragmentTimeout("fragment exceeded its per-fragment wall-clock budget")
 
 try:
     # Try modern importlib.metadata first (Python 3.10+)
@@ -98,6 +117,28 @@ def main():
         fanout = False
         fragments = [{"part_path": None, "parameters": parameters}]
 
+    # Per-fragment wall-clock budget = the whole-run budget T (the pod's K8s
+    # active_deadline_seconds, injected as DEADLINE_SECONDS) divided evenly across the
+    # fragments in THIS batch. Enforced only in fan-out mode — in whole-dataset mode the
+    # single fragment IS the run, there are no batch-mates to protect, and its failure
+    # must propagate (byte-identical to the pre-fan-out path). Mechanism: signal.setitimer
+    # (ITIMER_REAL → SIGALRM) armed around each run() call. Chosen over a watchdog thread
+    # or a per-fragment subprocess because it is in-process, needs no re-import/serialize of
+    # the process class, and its raised exception drops straight into the existing per-fragment
+    # try/except skip path. Its known limit — SIGALRM is delivered to the main thread and a
+    # handler can only run when control returns to the Python interpreter, so a fragment wedged
+    # in a long C call may overrun — is acceptable: the pod-level active_deadline_seconds = T is
+    # the HARD backstop (K8s SIGKILLs the whole pod), this in-loop budget is the softer
+    # anti-starvation guard. setitimer takes a float so sub-second shares are honoured.
+    try:
+        _deadline_seconds = float(os.environ.get('DEADLINE_SECONDS') or 0)
+    except ValueError:
+        _deadline_seconds = 0.0
+    per_fragment_budget = (_deadline_seconds / len(fragments)) if (_deadline_seconds > 0 and fragments) else 0.0
+    enforce_budget = fanout and per_fragment_budget > 0
+    if enforce_budget:
+        signal.signal(signal.SIGALRM, _raise_fragment_timeout)
+
     print(f"Running process type: {process_type}")
     print(f"Process ID: {process_id}")
     print(f"Project ID: {project_id}")
@@ -166,6 +207,9 @@ def main():
         # non-fanout pod has exactly one fragment with part_path=None (the
         # whole-dataset run — identical to the pre-fan-out behaviour).
         print(f"Processing {len(fragments)} fragment(s) in this pod")
+        if enforce_budget:
+            print(f"Per-fragment wall-clock budget: {per_fragment_budget:.1f}s "
+                  f"(whole-run T={_deadline_seconds:.0f}s / {len(fragments)} fragments)")
         for fragment in fragments:
             part_path = fragment.get("part_path")
             fragment_params = fragment["parameters"]
@@ -184,14 +228,24 @@ def main():
             }
 
             try:
-                result = process_class.run(storage_context=storage_context, **fragment_params)
+                # Arm the per-fragment budget (fan-out only). Disarmed in `finally` on every
+                # outcome — success, timeout, or any other error — so the timer never leaks
+                # into the next fragment or the post-loop marker writes.
+                if enforce_budget:
+                    signal.setitimer(signal.ITIMER_REAL, per_fragment_budget)
+                try:
+                    result = process_class.run(storage_context=storage_context, **fragment_params)
+                finally:
+                    if enforce_budget:
+                        signal.setitimer(signal.ITIMER_REAL, 0)
             except Exception as e:
-                # A fragment that raises is logged (full traceback to the pod log —
-                # never swallowed, CLAUDE.md rule 8) and SKIPPED; the pod continues
-                # with its remaining fragments. The skipped fragment writes no commit
-                # marker, so the backend derives it as FAILED (marker-absent ⟹ FAILED).
-                # For a bare/whole payload (no fan-out) there is nothing to skip to, so
-                # the failure propagates and the pod exits non-zero, exactly as before.
+                # A fragment that raises — including a FragmentTimeout from the per-fragment
+                # budget above — is logged (full traceback to the pod log — never swallowed,
+                # CLAUDE.md rule 8) and SKIPPED; the pod continues with its remaining fragments.
+                # The skipped fragment writes no commit marker, so the backend derives it as
+                # FAILED (marker-absent ⟹ FAILED). For a bare/whole payload (no fan-out) there
+                # is nothing to skip to, so the failure propagates and the pod exits non-zero,
+                # exactly as before.
                 if not fanout:
                     raise
                 print(f"ERROR: fragment {part_path} failed and was skipped: {e}", file=sys.stderr)
