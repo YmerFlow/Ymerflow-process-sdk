@@ -213,6 +213,12 @@ def main():
         for fragment in fragments:
             part_path = fragment.get("part_path")
             fragment_params = fragment["parameters"]
+            # The coordinator passes the fragment's content key (subplan 05) in the payload. It is
+            # INFORMATIONAL to the pod only: the pod's storage credential is prefix-scoped to its own
+            # processes/{proc}/{version}/ output path and has NO write access to the bucket-root
+            # fragments/{hash}/ store, so the BACKEND (admin creds) — not the pod — owns every write
+            # under fragments/{hash}/. The pod never touches that prefix. Read but unused here.
+            fragment_hash = fragment.get("fragment_hash")  # noqa: F841 (informational)
 
             # Inject storage context (+ the fragment's part_path) into run(). For a
             # bare/whole payload part_path is None and the process writes a whole
@@ -261,21 +267,37 @@ def main():
                 # TODO: POST to backend to register outputs
 
             # Per-fragment commit marker (fan-out only): written LAST, after run()
-            # has durably written all of this fragment's part files/markers, and
-            # ATOMICALLY (temp-then-rename). Its PRESENCE is what the backend reads
-            # to derive this fragment's state (present ⟹ DONE); a crash can only
-            # ever drop it, never leave it premature. A fragment may contribute to
-            # several output datasets (save points + final), so this single
-            # fragment-level marker — not any one output's index.json — is the
-            # authoritative, backend-agnostic per-fragment commit signal.
+            # has durably written all of this fragment's part files/markers, and as a
+            # SINGLE direct PutObject (atomic on an object store; the pod cred is
+            # write-scoped — no fs.mv/copy). Its PRESENCE is what the backend reads to
+            # derive this fragment's state (present ⟹ DONE); a crash can only ever drop
+            # it, never leave it premature.
+            #
+            # The marker is written ONLY within the pod's own writable
+            # processes/{process_id}/{version}/ prefix — the pod's storage credential is
+            # prefix-scoped there and has NO write access to the bucket-root fragments/{hash}/
+            # store, so the pod must never write under it. Its PRESENCE is the per-ATTEMPT DONE
+            # signal the backend reads (a dead pod leaves it absent ⟹ FAILED). Beyond part_path it
+            # records, per OUTPUT dataset, the URL of that output's per-part index.json slice the
+            # SDK wrote beside the part data (derived from result["outputs"] — each output's primary
+            # data-file URL — by swapping its extension to ".index.json", since the SDK writes
+            # <...>/parts/<slug>.<ext> and <...>/parts/<slug>.index.json together). After the batch
+            # terminalizes, the BACKEND (admin creds) reads THIS marker and writes the
+            # content-addressed store marker fragments/{hash}/info.json from it, linking those slice
+            # URLs in place — it never copies bytes, and the pod never touches fragments/{hash}/.
             if fanout:
                 slug = part_path.split("/", 1)[1] if "/" in part_path else part_path
+                outputs_map = (result or {}).get("outputs", {}) if isinstance(result, dict) else {}
+                slices = {name: (url.rsplit(".", 1)[0] + ".index.json")
+                          for name, url in (outputs_map or {}).items()}
                 fragment_marker_url = (
                     f"{storage_base}/processes/{process_id}/{version}/fragments/{slug}.json")
                 print(f"Writing fragment commit marker: {fragment_marker_url}")
                 _write_json_atomic(
                     fragment_marker_url,
-                    {"part_path": part_path, "completed_at": datetime.utcnow().isoformat() + "Z"},
+                    {"part_path": part_path,
+                     "completed_at": datetime.utcnow().isoformat() + "Z",
+                     "outputs": slices},
                     storage_kwargs,
                 )
 
