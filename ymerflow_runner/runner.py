@@ -322,7 +322,6 @@ def main():
 
     except Exception as e:
         print(f"ERROR: {str(e)}", file=sys.stderr)
-        import traceback
         traceback.print_exc()
         sys.exit(1)
 
