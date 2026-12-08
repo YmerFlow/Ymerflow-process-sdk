@@ -9,6 +9,14 @@ import fsspec
 from datetime import datetime
 
 
+# The bucket-root prefix of the content-addressed fragment store. A fan-out fragment's data files
+# live at {STORE_PREFIX}/{fragment_hash}/{batch_id}/… and its commit marker at
+# {STORE_PREFIX}/{fragment_hash}/info.json. Must match the backend's ProcessVersion.
+# _store_output_location (fragments/{content_key}) and the SDK's dataset_output_prefix. See
+# docs/plans/parallelization/architecture/fragment-store.md "On-disk layout".
+STORE_PREFIX = "fragments"
+
+
 class FragmentTimeout(Exception):
     """Raised when a fragment's run() exceeds its per-fragment wall-clock budget.
 
@@ -102,6 +110,11 @@ def main():
     backend_url = os.environ['BACKEND_URL']
     storage_base = os.environ['STORAGE_BASE']
     credential_strategy = os.environ.get('CREDENTIAL_STRATEGY', 'static-key')
+    # The batch's UUID (this pod's k8s Job name), injected by the coordinator. It is the
+    # per-attempt dir in the content-addressed store layout: a fan-out fragment writes its data
+    # files under fragments/{fragment_hash}/{batch_id}/ and, last, the fragments/{fragment_hash}/
+    # info.json commit marker. None for a whole-dataset run (no store involvement).
+    batch_id = os.environ.get('BATCH_ID')
 
     # Parse parameters. PARAMETERS_JSON carries EITHER a bare fragment (a single
     # parameter dict — today's exact payload, which an old-environment runner reads
@@ -213,17 +226,23 @@ def main():
         for fragment in fragments:
             part_path = fragment.get("part_path")
             fragment_params = fragment["parameters"]
-            # The coordinator passes the fragment's content key (subplan 05) in the payload. It is
-            # INFORMATIONAL to the pod only: the pod's storage credential is prefix-scoped to its own
-            # processes/{proc}/{version}/ output path and has NO write access to the bucket-root
-            # fragments/{hash}/ store, so the BACKEND (admin creds) — not the pod — owns every write
-            # under fragments/{hash}/. The pod never touches that prefix. Read but unused here.
-            fragment_hash = fragment.get("fragment_hash")  # noqa: F841 (informational)
+            # The coordinator passes the fragment's content key (subplan 05) in the payload. In
+            # fan-out mode the pod OWNS the writes under this key's store dir: its credential is
+            # scoped to fragments/{hash}/, so the process writes its data files to
+            # fragments/{hash}/{batch_id}/… and the pod writes the fragments/{hash}/info.json commit
+            # marker LAST (below). The backend no longer promotes any marker — it reads this one.
+            fragment_hash = fragment.get("fragment_hash")
 
-            # Inject storage context (+ the fragment's part_path) into run(). For a
-            # bare/whole payload part_path is None and the process writes a whole
-            # rooted dataset; for a fan-out fragment it is e.g. "parts/L050" and the
-            # process writes just that part + its marker.
+            # `fragment_outputs` is collected by the SDK's write_dataset (via storage_context): one
+            # one-part manifest slice per output dataset this fragment produced. The pod folds them
+            # into the single fragments/{hash}/info.json marker after run() returns. Fresh per
+            # fragment so one fragment's outputs never leak into the next's marker.
+            fragment_outputs = {}
+
+            # Inject storage context (+ the fragment's part_path + store coordinates) into run().
+            # For a bare/whole payload part_path is None and the process writes a whole rooted
+            # dataset under processes/{proc}/{version}/; for a fan-out fragment it is e.g.
+            # "parts/L050" and the process writes just that part into the store.
             storage_context = {
                 'process_id': process_id,
                 'project_id': project_id,
@@ -231,6 +250,9 @@ def main():
                 'storage_base': storage_base,
                 'storage_kwargs': storage_kwargs,
                 'part_path': part_path,
+                'fragment_hash': fragment_hash,
+                'batch_id': batch_id,
+                'fragment_outputs': fragment_outputs,
             }
 
             try:
@@ -266,38 +288,28 @@ def main():
                 print(f"Reporting outputs to backend: {result['outputs']}")
                 # TODO: POST to backend to register outputs
 
-            # Per-fragment commit marker (fan-out only): written LAST, after run()
-            # has durably written all of this fragment's part files/markers, and as a
-            # SINGLE direct PutObject (atomic on an object store; the pod cred is
-            # write-scoped — no fs.mv/copy). Its PRESENCE is what the backend reads to
-            # derive this fragment's state (present ⟹ DONE); a crash can only ever drop
-            # it, never leave it premature.
-            #
-            # The marker is written ONLY within the pod's own writable
-            # processes/{process_id}/{version}/ prefix — the pod's storage credential is
-            # prefix-scoped there and has NO write access to the bucket-root fragments/{hash}/
-            # store, so the pod must never write under it. Its PRESENCE is the per-ATTEMPT DONE
-            # signal the backend reads (a dead pod leaves it absent ⟹ FAILED). Beyond part_path it
-            # records, per OUTPUT dataset, the URL of that output's per-part index.json slice the
-            # SDK wrote beside the part data (derived from result["outputs"] — each output's primary
-            # data-file URL — by swapping its extension to ".index.json", since the SDK writes
-            # <...>/parts/<slug>.<ext> and <...>/parts/<slug>.index.json together). After the batch
-            # terminalizes, the BACKEND (admin creds) reads THIS marker and writes the
-            # content-addressed store marker fragments/{hash}/info.json from it, linking those slice
-            # URLs in place — it never copies bytes, and the pod never touches fragments/{hash}/.
+            # Per-fragment commit marker (fan-out only): the content-addressed store marker
+            # fragments/{fragment_hash}/info.json, written by the WINNING ATTEMPT (this pod) LAST —
+            # after run() has durably written every one of this fragment's output part files into
+            # fragments/{fragment_hash}/{batch_id}/… — and as a SINGLE direct PutObject (atomic on
+            # an object store; the pod cred is write-scoped to this fragments/{hash}/ dir — no
+            # fs.mv/copy). Its PRESENCE at this key-derived path is the per-ATTEMPT DONE signal the
+            # backend reads (present ⟹ DONE; a dead pod leaves it absent ⟹ FAILED, never premature).
+            # It lists exactly the URLs the SDK actually wrote under fragments/{hash}/{batch_id}/ —
+            # NO extension-swap derivation, NO separate .index.json slices. Because a fragment
+            # produces several output datasets but has ONE content key, the marker wraps one-part
+            # manifest slices in an `outputs` map keyed by output name (each slice individually the
+            # {id, mime_type, dataset_name, parts:{slug:{files}}} shape fragment-store.md describes);
+            # the backend merges them by output name into the version's datasets/{id}/info.json,
+            # linking the store URLs in place and never copying bytes. See
+            # docs/plans/parallelization-cleanup.md §1.
             if fanout:
-                slug = part_path.split("/", 1)[1] if "/" in part_path else part_path
-                outputs_map = (result or {}).get("outputs", {}) if isinstance(result, dict) else {}
-                slices = {name: (url.rsplit(".", 1)[0] + ".index.json")
-                          for name, url in (outputs_map or {}).items()}
                 fragment_marker_url = (
-                    f"{storage_base}/processes/{process_id}/{version}/fragments/{slug}.json")
+                    f"{storage_base}/{STORE_PREFIX}/{fragment_hash}/info.json")
                 print(f"Writing fragment commit marker: {fragment_marker_url}")
                 _write_json_atomic(
                     fragment_marker_url,
-                    {"part_path": part_path,
-                     "completed_at": datetime.utcnow().isoformat() + "Z",
-                     "outputs": slices},
+                    {"outputs": fragment_outputs},
                     storage_kwargs,
                 )
 
